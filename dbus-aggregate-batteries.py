@@ -18,6 +18,7 @@ from gi.repository import GLib
 import logging
 import sys
 import os
+import tempfile
 import platform
 import dbus
 import re
@@ -38,28 +39,237 @@ sys.path.insert(1, os.path.join(os.path.dirname(__file__), "ext"))
 # optionally from victron
 # sys.path.insert(1, "/opt/victronenergy/dbus-systemcalc-py/ext/velib_python")
 
-from vedbus import VeDbusService  # noqa: E402
+from vedbus import VeDbusService, VeDbusItemImport  # noqa: E402
 
-VERSION = "4.0.20260210-beta"
+VERSION = "4.3.20260611-beta"
+
+_STATE_FILE_CHARGE = "/data/apps/dbus-aggregate-batteries/storedvalue_charge"
+_STATE_FILE_BALANCING = "/data/apps/dbus-aggregate-batteries/storedvalue_last_balancing"
+
+# ── Publish gate (perf) ──────────────────────────────────────────────────
+#
+# The update loop rewrites every D-Bus path each cycle with raw floats, so
+# nearly every path lands in every ItemsChanged payload even when nothing
+# meaningful changed. velib already drops writes that are exactly equal to
+# the published value (VeDbusItemExport._local_set_value returns None), so
+# the only thing this proxy adds is a per-path significance threshold:
+# numeric flicker smaller than the threshold is not written at all.
+# Control-relevant paths (/Info CVL/CCL/DCL), alarms, flags and strings are
+# deliberately NOT thresholded — they publish on any change. Pattern proven
+# in dbus-aggregate-smartshunts (quiet bank: ~0.5 ItemsChanged/s -> 0).
+#
+# The comparison is made against the value currently published on D-Bus,
+# read back through the service context, NOT against a shadow copy of what
+# this driver last wrote. That matters twice over:
+#   * cumulative drift still emits, because the base only moves when a write
+#     actually goes through;
+#   * if anything else writes one of these (writeable) paths over D-Bus, the
+#     next comparison is against that foreign value, so the driver's own
+#     value is no longer suppressed and is reasserted on the next cycle —
+#     the behaviour that existed before the gate was added.
+#
+# Every PUBLISH_HEARTBEAT_S the thresholds are bypassed for one cycle so
+# values that drifted less than their threshold are brought up to date.
+# Values that are exactly equal are still not written; velib would not emit
+# for them anyway.
+#
+# Thresholds and heartbeat are configurable, see the "Dbus publish gate"
+# section of config.default.ini. A threshold of 0 leaves the path ungated.
+
+PUBLISH_GATE_THRESHOLDS = {
+    "/Dc/0/Voltage": settings.PUBLISH_GATE_VOLTAGE,  # V
+    "/Dc/0/Current": settings.PUBLISH_GATE_CURRENT,  # A
+    "/Dc/0/Power": settings.PUBLISH_GATE_POWER,  # W
+    "/Dc/0/Temperature": settings.PUBLISH_GATE_TEMPERATURE,  # degC
+    "/TimeToGo": settings.PUBLISH_GATE_TIME_TO_GO,  # s
+    "/ConsumedAmphours": settings.PUBLISH_GATE_CONSUMED_AMPHOURS,  # Ah
+    "/Soc": settings.PUBLISH_GATE_SOC,  # %
+}
+
+PUBLISH_HEARTBEAT_S = settings.PUBLISH_HEARTBEAT
+
+# The comparison base is the published float, not a rounded copy of it, and a
+# threshold like 0.1 has no exact binary representation. A genuine one step
+# change can therefore come out fractionally below its own threshold and be
+# suppressed: 100.0 - 99.9 is 0.09999999999999432, which is < 0.1. Roughly 60 %
+# of one step changes are affected at the shipped thresholds. One ulp-ish of
+# slack makes a real step always publish, while movement genuinely below the
+# threshold is still gated.
+_GATE_TOLERANCE = 1e-9
 
 
-class SystemBus(dbus.bus.BusConnection):
-    def __new__(cls):
-        return dbus.bus.BusConnection.__new__(cls, dbus.bus.BusConnection.TYPE_SYSTEM)
+def _is_gateable_number(value) -> bool:
+    """
+    True for values a threshold may be applied to.
+
+    bool is a subclass of int and must never be threshold compared: it has no
+    meaningful magnitude, and a True/False flip is always significant.
+    """
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
-class SessionBus(dbus.bus.BusConnection):
-    def __new__(cls):
-        return dbus.bus.BusConnection.__new__(cls, dbus.bus.BusConnection.TYPE_SESSION)
+class _GatedDbusServiceContext:
+    """Write-through context wrapper applying the publish gate."""
+
+    def __init__(self, proxy, ctx):
+        self._proxy = proxy
+        self._ctx = ctx
+
+    def __setitem__(self, path, value):
+        # The currently published value, not a copy of what we last wrote.
+        prev = self._ctx[path]
+        if prev is value or prev == value:
+            return
+        # NaN is not equal to itself, so an unchanged NaN passes the check
+        # above and the threshold check below and would be written every
+        # cycle. Treat NaN following NaN as unchanged.
+        if prev != prev and value != value:
+            return
+        if not self._proxy._heartbeat and _is_gateable_number(value) and _is_gateable_number(prev):
+            threshold = PUBLISH_GATE_THRESHOLDS.get(path)
+            if threshold is not None and abs(value - prev) < threshold - _GATE_TOLERANCE:
+                return
+        self._ctx[path] = value
+
+    def __getitem__(self, path):
+        return self._ctx[path]
 
 
-def get_bus() -> dbus.bus.BusConnection:
-    return SessionBus() if "DBUS_SESSION_BUS_ADDRESS" in os.environ else SystemBus()
+class _GatedDbusService:
+    """Proxy around VeDbusService adding significance gating."""
+
+    def __init__(self, svc):
+        self._svc = svc
+        self._last_heartbeat = tt.time()
+        self._heartbeat = False
+        """ True while a heartbeat cycle is in progress; thresholds are bypassed """
+
+    def __enter__(self):
+        now = tt.time()
+        self._heartbeat = now - self._last_heartbeat >= PUBLISH_HEARTBEAT_S
+        if self._heartbeat:
+            self._last_heartbeat = now
+        return _GatedDbusServiceContext(self, self._svc.__enter__())
+
+    def __exit__(self, *exc):
+        return self._svc.__exit__(*exc)
+
+    def __setitem__(self, path, value):
+        # Outside a with block; velib drops the write if the value is unchanged.
+        self._svc[path] = value
+
+    def __getitem__(self, path):
+        return self._svc[path]
+
+    def __getattr__(self, name):
+        return getattr(self._svc, name)
+
+
+# our own D-Bus service name, and the prefix of the physical battery services we
+# aggregate (the trailing dot matters: it must not match e.g. a "batterysomething")
+AGGREGATE_SERVICE_NAME = "com.victronenergy.battery.aggregate"
+BATTERY_SERVICE_PREFIX = "com.victronenergy.battery."
+
+
+# How often the tolerated "a constituent is not serving data" state is repeated
+# in the log while it lasts. Opening and closing the gap are always logged; in
+# between, one line every this many seconds is enough to see that the gap is
+# still open, instead of one line per update cycle. A minute matches the
+# cadence used for every other periodic emitter on the box: the service log is
+# rotated on size, so a 10 s repeat during a long outage pushed the lines that
+# explain the outage out of the retained window.
+MISSING_DATA_LOG_PERIOD = 60
+
+
+class ConstituentDataMissing(Exception):
+    """A constituent battery is not currently serving data the aggregate needs.
+
+    Distinct from every other read error because it means the values are absent,
+    not wrong. The usual cause is not a BMS publishing nonsense but a battery
+    driver restarting: its service leaves the bus entirely and the D-Bus monitor
+    answers None for its paths rather than raising. That is a normal event in a
+    Venus OS system and lasts as long as the neighbouring driver needs, roughly
+    50 s measured on a production Cerbo GX, so it must not consume READ_TRIALS
+    and must not take this process down. It is only ridden out for
+    MISSING_DATA_TOLERANCE, though: an absence far longer than a restart is a
+    problem in its own right and is escalated rather than hidden.
+
+    While it lasts, nothing at all is published: Current and Power are sums over
+    the batteries and Voltage and Temperature are divided by NR_OF_BATTERIES, so
+    an aggregate over the remaining subset would under-report the bank current
+    or skew the average, and a wrong number reaching DVCC is worse than a gap in
+    the published values. See DbusAggBatService._tolerate_missing_data().
+    """
+
+
+def _write_atomic(path: str, content: str) -> None:
+    """Write content atomically to path via a temporary file and os.replace."""
+    dir_ = os.path.dirname(path)
+    with tempfile.NamedTemporaryFile(mode="w", dir=dir_, delete=False, suffix=".tmp") as tmp:
+        tmp.write(content)
+        tmp.flush()
+        os.fsync(tmp.fileno())
+    os.replace(tmp.name, path)
+
+
+def _log_value(value, spec="%.1f"):
+    """Format a number for a log line, tolerating None.
+
+    A log line must never take the update loop down. "%.1f" % None raises
+    TypeError("must be real number, not NoneType"), and an exception escaping
+    _update() costs far more than a missing digit: GLib removes the source of a
+    callback that raised, so the aggregation would simply stop, quietly, with
+    the last published values frozen on the bus.
+
+    The guards in _update() are what keep the aggregated values themselves from
+    being None; this is the seat belt for the logging, not a substitute.
+    """
+    return "n/a" if value is None else spec % value
+
+
+def get_bus():
+    """Return the shared system bus connection (singleton provided by dbus-python)."""
+    return dbus.SessionBus() if "DBUS_SESSION_BUS_ADDRESS" in os.environ else dbus.SystemBus()
 
 
 class DbusAggBatService(object):
 
-    def __init__(self, servicename="com.victronenergy.battery.aggregate"):
+    # State of the tolerated gap in which a constituent is not serving data.
+    # Kept at class level so that the window is defined for every instance from
+    # its first _update() on, without _update() having to guard against an
+    # attribute that has not been assigned yet.
+    _missingDataSince = None
+    """ tt.time() when the current gap opened, None while the data is complete """
+
+    _missingDataLastLog = None
+    """ tt.time() when the current gap was last mentioned in the log """
+
+    _missingDataExpired = False
+    """ True once the current gap has outlived MISSING_DATA_TOLERANCE """
+
+    _readFailingSince = None
+    """ tt.time() of the first counted read failure in the current streak, None while reads succeed """
+
+    _retryPending = False
+    """ True while a one-shot retry of a failed _update() is armed, see _arm_retry() """
+
+    _intervalCurrent = None
+    """ bank current read at the last completed update, integrated over the next interval """
+
+    # how many updates ran since the periodic log last said so, and what started
+    # them; the floor's share is the rest (see the periodic logging in _update)
+    _updatesRun = 0
+    _updatesReactive = 0
+    """ run by _update_reactive(), the retries included """
+    _updatesRetry = 0
+
+    _extremaMissing = None
+    """ {(quantity, battery): {halves, since, last_log}} for the constituents currently
+    excluded from an extrema aggregation. Filled in on first use by
+    _warn_missing_extrema(), never here: a dictionary at class level would be one
+    dictionary for every instance. """
+
+    def __init__(self, servicename=AGGREGATE_SERVICE_NAME):
         self._fn = Functions()
         self._batteries_dict = {}
         """ dictionary with battery name as key and dbus service as value """
@@ -93,9 +303,15 @@ class DbusAggBatService(object):
         self._multi_connected = True
         # implementing hysteresis for allowing discharge
         self._fullyDischarged = False
+        # reactive-update coalescing guard (see _on_input_changed)
+        self._updating = False
+        # reactive triggers stay disarmed until the battery search completed
+        # and the periodic update loop has been started (_update is not safe
+        # to run before then)
+        self._reactive_ready = False
         self._dbusConn = get_bus()
         logging.info("Initializing VeDbusService...")
-        self._dbusservice = VeDbusService(servicename, self._dbusConn, register=False)
+        self._dbusservice = _GatedDbusService(VeDbusService(servicename, self._dbusConn, register=False))
         logging.info("VeDbusService initialized")
         self._timeOld = tt.time()
         # written when dynamic CVL limit activated
@@ -111,13 +327,25 @@ class DbusAggBatService(object):
         # last timestamp then the log was printed
         self._logLastPrintTimeStamp = 0
 
+        self.SETTINGS_PATH_SHORT = "Devices/aggregatebatteries/CustomName"  # without /Settings/ prefix for AddSetting
+        self.SETTINGS_PATH = "/Settings/" + self.SETTINGS_PATH_SHORT  # with /Settings/ prefix for VeDbusItemImport
+
         # read initial charge from text file
         try:
-            self._charge_file = open("/data/apps/dbus-aggregate-batteries/storedvalue_charge", "r")  # read
-            self._ownCharge = float(self._charge_file.readline().strip())
-            self._charge_file.close()
+            with open(_STATE_FILE_CHARGE, "r") as f:
+                self._ownCharge = float(f.readline().strip())
             self._ownCharge_old = self._ownCharge
             logging.info("Initial Ah read from file: %.0fAh" % (self._ownCharge))
+        except FileNotFoundError:
+            logging.warning("Charge file not found. Starting with 0 Ah.")
+            self._ownCharge = 0.0
+            self._ownCharge_old = self._ownCharge
+            _write_atomic(_STATE_FILE_CHARGE, "%.3f" % self._ownCharge)
+        except ValueError:
+            logging.warning("Charge file corrupt. Starting with 0 Ah.")
+            self._ownCharge = 0.0
+            self._ownCharge_old = self._ownCharge
+            _write_atomic(_STATE_FILE_CHARGE, "%.3f" % self._ownCharge)
         except Exception:
             logging.error("Charge file read error. Exiting...")
             tt.sleep(settings.TIME_BEFORE_RESTART)
@@ -126,12 +354,8 @@ class DbusAggBatService(object):
         # read the day of the last balancing from text file
         if settings.OWN_CHARGE_PARAMETERS:
             try:
-                self._lastBalancing_file = open(
-                    "/data/apps/dbus-aggregate-batteries/storedvalue_last_balancing",
-                    "r",
-                )
-                self._lastBalancing = int(self._lastBalancing_file.readline().strip())
-                self._lastBalancing_file.close()
+                with open(_STATE_FILE_BALANCING, "r") as f:
+                    self._lastBalancing = int(f.readline().strip())
                 # in days
                 time_unbalanced = int((dt.now()).strftime("%j")) - self._lastBalancing
                 if time_unbalanced < 0:
@@ -139,6 +363,12 @@ class DbusAggBatService(object):
                     time_unbalanced += 365
                 logging.info("Last balancing done at the %d. day of the year" % (self._lastBalancing))
                 logging.info("Batteries balanced %d days ago." % time_unbalanced)
+            except FileNotFoundError:
+                logging.warning("Last balancing file not found. Treating as never balanced.")
+                self._lastBalancing = 0
+            except ValueError:
+                logging.warning("Last balancing file corrupt. Treating as never balanced.")
+                self._lastBalancing = 0
             except Exception:
                 logging.error("Last balancing file read error. Exiting...")
                 tt.sleep(settings.TIME_BEFORE_RESTART)
@@ -154,9 +384,16 @@ class DbusAggBatService(object):
         # this product ID was randomly selected - please exchange, if interference with another component
         self._dbusservice.add_path("/ProductId", 0xBA44)
         self._dbusservice.add_path("/ProductName", "AggregateBatteries")
+        self._dbusservice.add_path("/CustomName", "AggregateBatteries", writeable=True, onchangecallback=self._callback_changed_custom_name)
         self._dbusservice.add_path("/FirmwareVersion", VERSION)
         self._dbusservice.add_path("/HardwareVersion", VERSION)
         self._dbusservice.add_path("/Connected", 1)
+        # Measurement-graph declaration: this service re-publishes values
+        # rolled up from other battery services; summing consumers must not
+        # count it alongside its constituents. See docs/measurement-topology.md.
+        # TracksServices is filled once the battery search completes.
+        self._dbusservice.add_path("/Measurement/Kind", "derived")
+        self._dbusservice.add_path("/Measurement/TracksServices", "", writeable=True)
 
         # Create DC paths
         self._dbusservice.add_path(
@@ -195,7 +432,9 @@ class DbusAggBatService(object):
 
         # Create temperature paths
         self._dbusservice.add_path("/Dc/0/Temperature", None, writeable=True)
+        self._dbusservice.add_path("/System/MinTemperatureCellId", None, writeable=True)
         self._dbusservice.add_path("/System/MinCellTemperature", None, writeable=True)
+        self._dbusservice.add_path("/System/MaxTemperatureCellId", None, writeable=True)
         self._dbusservice.add_path("/System/MaxCellTemperature", None, writeable=True)
 
         # Create extras paths
@@ -278,12 +517,12 @@ class DbusAggBatService(object):
         while self._dbusMon is None:
             tt.sleep(1)
 
-        # register VeDbusService after all paths where added
-        logging.info("Registering VeDbusService...")
-        self._dbusservice.register()
-
         # search com.victronenergy.settings
         GLib.timeout_add_seconds(settings.UPDATE_INTERVAL_FIND_DEVICES, self._find_settings)
+
+        # register VeDbusService after all paths where added and all data is available
+        logging.info("Registering VeDbusService...")
+        self._dbusservice.register()
 
     # #############################################################################################################
     # #############################################################################################################
@@ -293,8 +532,22 @@ class DbusAggBatService(object):
 
     def _startMonitor(self):
         logging.info("Starting dbusmonitor...")
-        self._dbusMon = DbusMon()
+        self._dbusMon = DbusMon(value_changed_callback=self._on_input_changed)
         logging.info("dbusmonitor started")
+
+    def _followed_services(self):
+        """Every service _update() reads from the monitor's cache under the active config.
+
+        _update() hands this to the monitor, which stops listening to every other
+        service, so a service missing here would read as absent. It is the trigger
+        set of _input_services() plus the settings service under
+        OWN_CHARGE_PARAMETERS: /Settings/CGwacs/OvervoltageFeedIn is read when
+        dynamic CVL starts, so it has to stay fresh, but a change of it is not a
+        reason to recompute."""
+        services = self._input_services()
+        if settings.OWN_CHARGE_PARAMETERS:
+            services.add("com.victronenergy.settings")
+        return services
 
     # ####################################################################
     # ####################################################################
@@ -303,7 +556,7 @@ class DbusAggBatService(object):
     # ####################################################################
     # ####################################################################
 
-    def _find_settings(self):
+    def _find_settings(self) -> bool:
         logging.info("Searching Settings: Trial Nr. %d" % self._searchTrials)
         try:
             for service in self._dbusConn.list_names():
@@ -324,6 +577,25 @@ class DbusAggBatService(object):
 
         if self._settings is not None:
             self._searchTrials = 1
+
+            # try to read saved CustomName from settings and apply it if exists
+            try:
+                setting_item = VeDbusItemImport(self._dbusConn, self._settings, self.SETTINGS_PATH, createsignal=False)
+                if setting_item.exists:
+                    custom_name = setting_item.get_value()
+                    if custom_name is not None and custom_name != "AggregateBatteries":
+                        self._dbusservice["/CustomName"] = custom_name
+                        logging.info(f'   |- Custom name restored from settings: "{custom_name}"')
+            except Exception:
+                (
+                    exception_type,
+                    exception_object,
+                    exception_traceback,
+                ) = sys.exc_info()
+                file = exception_traceback.tb_frame.f_code.co_filename
+                line = exception_traceback.tb_lineno
+                logging.debug(f"Could not read CustomName from settings: {repr(exception_object)} of type {exception_type} in {file} line #{line}")
+
             # search batteries on DBus if present
             GLib.timeout_add_seconds(settings.UPDATE_INTERVAL_FIND_DEVICES, self._find_batteries)
             # all OK, stop calling this function
@@ -343,7 +615,7 @@ class DbusAggBatService(object):
     # #####################################################################
     # #####################################################################
 
-    def _find_batteries(self):
+    def _find_batteries(self) -> bool:
         self._batteries_dict = {}
 
         # SmartShunt list - will be populated so battery category SmartShunts are at the beginning of the list
@@ -396,8 +668,15 @@ class DbusAggBatService(object):
         # if Dbus monitor not running yet, new trial instead of exception
         try:
             service_names = [str(name) for name in self._dbusConn.list_names() if "com.victronenergy" in str(name)]
+            # one summary line at INFO; the full enumeration of every service on
+            # the bus is dozens of lines per trial and only useful when debugging
+            candidates = [name for name in service_names if settings.BATTERY_SERVICE_NAME in name or settings.DCLOAD_SERVICE_NAME in name]
+            logging.info(
+                "|- Dbusmonitor sees %d com.victronenergy services, %d battery/dcload candidates: %s"
+                % (len(service_names), len(candidates), ", ".join(sorted(candidates)))
+            )
             for service in sorted(service_names):
-                logging.info("|- Dbusmonitor sees: %s" % (service))
+                logging.debug("|- Dbusmonitor sees: %s" % (service))
                 # Current device is in Victron "battery" service
                 battery_service = settings.BATTERY_SERVICE_NAME in service
                 # Current device is in Victron "dcload" service (i.e. a SmartShunt set to DC metering)
@@ -458,12 +737,20 @@ class DbusAggBatService(object):
                                 )
 
                         # Check if Nr. of cells is equal
-                        if self._dbusMon.dbusmon.get_value(service, "/System/NrOfCellsPerBattery") != settings.NR_OF_CELLS_PER_BATTERY:
+                        nr_of_cells = self._dbusMon.dbusmon.get_value(service, "/System/NrOfCellsPerBattery")
+
+                        if settings.CAN_batteries:
+                            if nr_of_cells is not None and nr_of_cells != settings.NR_OF_CELLS_PER_BATTERY:
+                                logging.error("     |- Number of battery cells does not match config:")
+                                logging.error("        |- Cells found in battery:         %d" % nr_of_cells)
+                                logging.error("        |- Cells specified in config file: %d" % settings.NR_OF_CELLS_PER_BATTERY)
+                                logging.error("Exiting...")
+                                tt.sleep(settings.TIME_BEFORE_RESTART)
+                                sys.exit(1)
+                        elif nr_of_cells != settings.NR_OF_CELLS_PER_BATTERY:
                             logging.error("     |- Number of battery cells does not match config:")
-                            logging.error(
-                                "        |- Cells found in battery:         %d" % (self._dbusMon.dbusmon.get_value(service, "/System/NrOfCellsPerBattery"))
-                            )
-                            logging.error("        |- Cells specified in config file: %d" % (settings.NR_OF_CELLS_PER_BATTERY))
+                            logging.error("        |- Cells found in battery:         %d" % nr_of_cells)
+                            logging.error("        |- Cells specified in config file: %d" % settings.NR_OF_CELLS_PER_BATTERY)
                             logging.error("Exiting...")
                             tt.sleep(settings.TIME_BEFORE_RESTART)
                             sys.exit(1)
@@ -575,7 +862,10 @@ class DbusAggBatService(object):
             else:
                 self._timeOld = tt.time()
                 # if current from BMS start the _update loop
-                GLib.timeout_add_seconds(settings.UPDATE_INTERVAL_DATA, self._update)
+                self._reactive_ready = True
+                GLib.timeout_add_seconds(max(self.REACTIVE_FLOOR_S, settings.UPDATE_INTERVAL_DATA), self._update_periodic)
+
+                self._dbusservice["/Measurement/TracksServices"] = ",".join(sorted(self._batteries_dict.values()))
 
             # all OK, stop calling this function
             return False
@@ -646,7 +936,10 @@ class DbusAggBatService(object):
         else:
             self._timeOld = tt.time()
             # if no MPPTs start the _update loop
-            GLib.timeout_add_seconds(settings.UPDATE_INTERVAL_DATA, self._update)
+            self._reactive_ready = True
+            GLib.timeout_add_seconds(max(self.REACTIVE_FLOOR_S, settings.UPDATE_INTERVAL_DATA), self._update_periodic)
+
+            self._dbusservice["/Measurement/TracksServices"] = ",".join(sorted(self._batteries_dict.values()))
 
         # all OK, stop calling this function
         return False
@@ -682,7 +975,10 @@ class DbusAggBatService(object):
         logging.info("> %d MPPT(s) found." % (mpptsCount))
         if mpptsCount == settings.NR_OF_MPPTS:
             self._timeOld = tt.time()
-            GLib.timeout_add_seconds(settings.UPDATE_INTERVAL_DATA, self._update)
+            self._reactive_ready = True
+            GLib.timeout_add_seconds(max(self.REACTIVE_FLOOR_S, settings.UPDATE_INTERVAL_DATA), self._update_periodic)
+
+            self._dbusservice["/Measurement/TracksServices"] = ",".join(sorted(self._batteries_dict.values()))
             # all OK, stop calling this function
             return False
         elif self._searchTrials < settings.SEARCH_TRIALS:
@@ -694,13 +990,373 @@ class DbusAggBatService(object):
             tt.sleep(settings.TIME_BEFORE_RESTART)
             sys.exit(1)
 
+    def _callback_changed_custom_name(self, path, value):
+        """
+        Save the custom name to the dbus service com.victronenergy.settings/Settings/Devices/aggregatebatteries/CustomName
+
+        :param path: The dbus path being changed
+        :param value: The new custom name value
+        :return: The value if successful, None if failed
+        """
+
+        try:
+            # First check if the setting path exists in the settings service
+            setting_exists = False
+            try:
+                # Try to get the value to check if it exists
+                test_item = VeDbusItemImport(self._dbusConn, self._settings, self.SETTINGS_PATH, createsignal=False)
+                setting_exists = test_item.exists
+            except Exception:
+                setting_exists = False
+
+            # If setting doesn't exist, create it using AddSetting D-Bus method
+            if not setting_exists:
+                logging.info(f"Setting {self.SETTINGS_PATH} doesn't exist, creating it...")
+                try:
+                    settings_obj = self._dbusConn.get_object(self._settings, "/Settings")
+                    settings_iface = dbus.Interface(settings_obj, "com.victronenergy.Settings")
+                    # AddSetting(group, name, default_value, type, min, max)
+                    # type 's' = string, empty string for group means root /Settings/
+                    settings_iface.AddSetting("", self.SETTINGS_PATH_SHORT, value, "s", "", "")
+                    logging.info(f"Successfully created setting {self.SETTINGS_PATH}")
+                except dbus.exceptions.DBusException as e:
+                    logging.warning(f"Failed to create setting via AddSetting: {e}")
+                    # Setting might already exist, continue to try setting it
+
+            # Now set the value using VeDbusItemImport directly (bypasses dbusmonitor)
+            setting_item = VeDbusItemImport(self._dbusConn, self._settings, self.SETTINGS_PATH, createsignal=False)
+            result = setting_item.set_value(value)
+
+            if result == 0:
+                logging.info(f'CustomName successfully changed to "{value}"')
+                return value
+            else:
+                logging.warning(f'CustomName change to "{value}" failed with result: {result}')
+                return False
+
+        except Exception:
+            (
+                exception_type,
+                exception_object,
+                exception_traceback,
+            ) = sys.exc_info()
+            file = exception_traceback.tb_frame.f_code.co_filename
+            line = exception_traceback.tb_lineno
+            logging.warning(f"Exception occurred: {repr(exception_object)} of type {exception_type} in {file} line #{line}")
+            return False
+
+    def _warn_missing_extrema(self, quantity, max_dict, min_dict):
+        """
+        Name every constituent that is about to be excluded from an extrema aggregation.
+
+        Both the max. and the min. dictionary are inspected, so a battery that
+        reports one half of the pair but not the other is announced too: it is
+        still dropped from half of the aggregation, and a silently shrinking
+        aggregation is exactly the kind of thing nobody notices until a number
+        looks wrong months later.
+
+        A battery missing both halves (the common case for one serving nothing)
+        is announced once, saying both are missing, not twice. The dictionary
+        keys are "<custom name>: <cell id>" and the cell id of a missing value
+        is itself usually None, so the batteries are grouped by the name part.
+
+        This is not a gap in the sense of ConstituentDataMissing: the other
+        batteries still have cell data, so the aggregation is computed and
+        published as usual. It is a state that lasts, though - a battery running
+        on its fallback shunt has no per-cell data by construction until its BMS
+        answers, which was 19 s on the system this was measured on - so it gets
+        the same treatment as a tolerated gap: announced when it starts,
+        repeated at most every MISSING_DATA_LOG_PERIOD while it lasts, and
+        announced again when the cell data comes back. The first line and the
+        recovery line are never throttled; only the repeats are.
+
+        The state is tracked per battery and per quantity, so one battery going
+        cell blind neither suppresses nor delays the announcement of the next
+        one, and a battery losing the second half of a pair is announced again
+        rather than folded into the throttled repeats.
+        """
+        missing = {}
+        for half, extrema_dict in (("Max.", max_dict), ("Min.", min_dict)):
+            for key, value in extrema_dict.items():
+                if value is None:
+                    missing.setdefault(key.rsplit(": ", 1)[0], []).append(half)
+
+        now = tt.time()
+        # created here, never at class level: a mutable class attribute would be
+        # shared by every instance
+        if self._extremaMissing is None:
+            self._extremaMissing = {}
+
+        for battery, halves in missing.items():
+            halves_text = " and ".join(halves)
+            state = self._extremaMissing.get((quantity, battery))
+
+            if state is None or state["halves"] != halves_text:
+                # a new exclusion, or a different half of the pair went missing
+                logging.warning("%s %s missing from '%s' — excluded from aggregation this cycle" % (halves_text, quantity, battery))
+                self._extremaMissing[(quantity, battery)] = {
+                    "halves": halves_text,
+                    "since": now if state is None else state["since"],
+                    "last_log": now,
+                }
+            elif now - state["last_log"] >= MISSING_DATA_LOG_PERIOD:
+                logging.warning(
+                    "%s %s still missing from '%s' after %.0f s — still excluded from aggregation" % (halves_text, quantity, battery, now - state["since"])
+                )
+                state["last_log"] = now
+
+        for tracked_quantity, battery in list(self._extremaMissing):
+            if tracked_quantity == quantity and battery not in missing:
+                state = self._extremaMissing.pop((tracked_quantity, battery))
+                logging.warning("%s of '%s' complete again after %.0f s — back in the aggregation" % (quantity.capitalize(), battery, now - state["since"]))
+
+    def _tolerate_missing_data(self, error):
+        """
+        Decide whether a constituent's absence is still to be waited out.
+
+        Returns True while the gap is inside MISSING_DATA_TOLERANCE, which asks
+        the caller to publish nothing at all and try again on the next cycle.
+        The service then simply keeps the values it published last: the last
+        complete aggregate is a better answer for DVCC than a fresh one computed
+        over a subset of the bank.
+
+        Returns False once the gap has lasted longer than the operator allows,
+        or immediately when the tolerance is 0, which restores the behaviour of
+        counting the read trial and eventually restarting.
+
+        Time is measured on the wall clock, not in failed attempts, because what
+        is being waited for is a wall clock event (a neighbouring driver coming
+        back), and because the number of attempts within a gap depends on how
+        chatty the *other* batteries are when the aggregation is driven by their
+        changes rather than by a timer.
+        """
+        if settings.MISSING_DATA_TOLERANCE <= 0:
+            return False
+
+        now = tt.time()
+
+        if self._missingDataSince is None:
+            self._missingDataSince = now
+            self._missingDataLastLog = None
+            self._missingDataExpired = False
+
+        # already given up on this gap: stay out of the way of the read failure
+        # path, and above all do not log the same line on every further cycle
+        if self._missingDataExpired:
+            return False
+
+        gap = now - self._missingDataSince
+
+        if gap > settings.MISSING_DATA_TOLERANCE:
+            self._missingDataExpired = True
+            logging.error(
+                "Battery data still missing after %.0f s, more than MISSING_DATA_TOLERANCE (%d s): %s. Treating it as a read failure."
+                % (gap, settings.MISSING_DATA_TOLERANCE, error)
+            )
+            return False
+
+        if self._missingDataLastLog is None:
+            logging.warning(
+                "Battery data missing: %s. Publishing nothing until it is complete again, for up to %d s." % (error, settings.MISSING_DATA_TOLERANCE)
+            )
+            self._missingDataLastLog = now
+        elif now - self._missingDataLastLog >= MISSING_DATA_LOG_PERIOD:
+            logging.warning("Battery data still missing after %.0f s: %s. Still publishing nothing." % (gap, error))
+            self._missingDataLastLog = now
+
+        return True
+
+    def _missing_data_complete_again(self):
+        """Close a tolerated gap after a successful read and say so in the log."""
+        if self._missingDataSince is None:
+            return
+        logging.warning("Battery data complete again after %.0f s. Publishing resumed." % (tt.time() - self._missingDataSince))
+        self._missingDataSince = None
+        self._missingDataLastLog = None
+        self._missingDataExpired = False
+
+    def _count_read_failure(self):
+        """
+        Count a failed read, and exit once reads have failed for as long as READ_TRIALS used to allow.
+
+        The update loop used to run every UPDATE_INTERVAL_DATA, so READ_TRIALS
+        failures meant (READ_TRIALS - 1) * UPDATE_INTERVAL_DATA seconds from the
+        first failure to the exit. Updates now run on input changes and at a
+        slow floor, so both are required: the time, because a burst of input
+        changes can deliver READ_TRIALS failed calls within a second, and the
+        count, because two failures far apart were never an exit either. The
+        retry armed below keeps the failures coming at UPDATE_INTERVAL_DATA, so
+        the exit is not later than it was.
+        """
+        now = tt.time()
+        # a clock that steps back must not hold the exit off: count the streak from here
+        if self._readFailingSince is None or now < self._readFailingSince:
+            self._readFailingSince = now
+        failing_for = now - self._readFailingSince
+        allowed = (settings.READ_TRIALS - 1) * settings.UPDATE_INTERVAL_DATA
+        logging.error("Read trial nr. %d of %d: reads failing for %.0f s, exit after %d s" % (self._readTrials, settings.READ_TRIALS, failing_for, allowed))
+        self._readTrials += 1
+        if self._readTrials > settings.READ_TRIALS and failing_for >= allowed:
+            logging.error("DBus read failed. Exiting...")
+            tt.sleep(settings.TIME_BEFORE_RESTART)
+            sys.exit(1)
+        self._arm_retry()
+        # next call allowed
+        return True
+
+    def _arm_retry(self):
+        """
+        Run _update() again in UPDATE_INTERVAL_DATA seconds, once, because the last one did not complete.
+
+        Updates normally run on an input change or at the REACTIVE_FLOOR_S
+        floor. While reads fail, that is too slow twice over: the read trials
+        would take up to READ_TRIALS floors to run out, with the last limits
+        held on the bus all that time, and a constituent that comes back is not
+        announced by a change callback (velib refills its cache silently), so
+        publishing would resume only at the next floor. One retry at a time at
+        UPDATE_INTERVAL_DATA restores the bounds the one second loop gave, and a
+        healthy bank still costs one periodic update per floor.
+        """
+        if self._retryPending:
+            return
+        self._retryPending = True
+        # the millisecond timer, not timeout_add_seconds: that one is rounded to
+        # a shared second boundary and may fire most of a second off the interval
+        GLib.timeout_add(settings.UPDATE_INTERVAL_DATA * 1000, self._retry_update)
+
+    def _retry_update(self):
+        self._retryPending = False
+        # a reactive update already queued reads the same cache and runs first
+        if not self._updating:
+            self._updatesRetry += 1
+            self._updating = True
+            self._update_reactive()
+        # one-shot: an update that fails again arms the next retry itself
+        return False
+
     # #################################################################################
     # #################################################################################
     # ### aggregate values of physical batteries, perform calculations, update Dbus ###
     # #################################################################################
     # #################################################################################
 
+    # ── Reactive updates (perf) ─────────────────────────────────────────
+    #
+    # Pattern from dbus-aggregate-smartshunts: instead of recomputing all
+    # aggregate values on a fixed 1 s timer regardless of change, run
+    # _update() when a monitored battery value actually changed.  The
+    # periodic timer remains as a slow floor (see REACTIVE_FLOOR_S) so
+    # time-integration, staleness detection and the read-failure counters
+    # keep ticking even on a completely silent bus.  While an update does
+    # not complete (a read failure or a tolerated gap), a one-shot retry at
+    # UPDATE_INTERVAL_DATA stands in for the old loop, so that the read
+    # trials and the recovery keep their bounds (see _arm_retry).  Bursts are coalesced
+    # by the _updating guard: changes arriving while an update is queued
+    # or running are served by that run (it reads the monitor's current
+    # cache), not queued again.  With gated publishers upstream, an idle
+    # bank costs near-zero CPU; real changes propagate with less latency
+    # than the old fixed poll.
+    REACTIVE_FLOOR_S = 10
+
+    def _input_services(self):
+        """
+        The D-Bus services whose monitored values _update() reads, under the active config.
+
+        The constituent batteries always; with CURRENT_FROM_VICTRON also the
+        Multi, the MPPTs and the SmartShunts the bank current is taken from; with
+        OWN_SOC also the system service, whose /SystemState/LowSoc decides the
+        published TimeToGo. A change in any of them changes what _update() would
+        publish, so each is a trigger. /Settings/CGwacs/OvervoltageFeedIn is read
+        too, but only as a snapshot when dynamic CVL starts, so it is not one.
+        """
+        services = set(self._batteries_dict.values())
+        if settings.CURRENT_FROM_VICTRON:
+            if self._multi is not None:
+                services.add(self._multi)
+            services.update(self._mppts_list)
+            services.update(self._smartShunt_list)
+        if settings.OWN_SOC:
+            services.add("com.victronenergy.system")
+        return services
+
+    def _on_input_changed(self, service, path, options, changes, device_instance):
+        # DbusMonitor already marshals value changes onto the GLib main loop, so
+        # this runs there and needs no locking. It still only schedules: one
+        # _update() per burst, instead of one per changed path.
+        service = str(service)
+        # only a change in something _update() reads is a reason to recompute:
+        # a battery class service that is not a constituent (a Lynx shunt, a tank
+        # sender) would otherwise cost a full recompute on every one of its changes
+        if service not in self._input_services():
+            return
+        # Never recompute because of our own publishes: that would be a feedback
+        # loop, and a nasty one to diagnose in the field. dbusmon's ignoreServices
+        # is the primary defence, this second one costs a single comparison and
+        # does not depend on how the monitor was set up.
+        if service == AGGREGATE_SERVICE_NAME:
+            return
+        if not self._reactive_ready or self._updating:
+            return
+        self._updating = True
+        GLib.idle_add(self._update_reactive)
+
+    def _update_reactive(self):
+        self._updatesReactive += 1
+        try:
+            self._update()
+        except Exception:
+            # An exception escaping a GLib idle callback is printed to stderr by
+            # PyGObject and never reaches the service log, where it would be seen.
+            # _update() owns the read-trial and restart logic internally (and exits
+            # via SystemExit, which is not caught here), so this only makes an
+            # otherwise invisible failure visible.
+            self._log_escaped_exception("reactive")
+        finally:
+            self._updating = False
+        return False  # one-shot
+
+    def _update_periodic(self):
+        """
+        The REACTIVE_FLOOR_S timer's callback: run _update() and keep the timer.
+
+        GLib removes a timeout source whose callback raises. The floor is the only
+        periodic source, and on a silent bank the only thing that notices a
+        constituent that stopped answering, so an exception escaping _update()
+        must not end it. It is logged like one from a reactive update; the exit
+        of a failed read is a SystemExit and still ends the process.
+        """
+        try:
+            self._update()
+        except Exception:
+            self._log_escaped_exception("periodic")
+        return True
+
+    @staticmethod
+    def _log_escaped_exception(kind):
+        """Log the exception being handled, which escaped _update() in a ``kind`` update, with where it was raised."""
+        (
+            exception_type,
+            exception_object,
+            exception_traceback,
+        ) = sys.exc_info()
+        # sys.exc_info() hands back the OUTERMOST traceback entry, which is the
+        # frame of the callback: reporting it names the self._update() call site,
+        # not the code that actually failed. Walk to the innermost entry so the
+        # summary line points at the raising statement, and let exc_info=True
+        # append the frames in between, which is what tells you how the recompute
+        # got there.
+        while exception_traceback.tb_next is not None:
+            exception_traceback = exception_traceback.tb_next
+        file = exception_traceback.tb_frame.f_code.co_filename
+        line = exception_traceback.tb_lineno
+        logging.error(
+            f"Exception occurred in {kind} update: {repr(exception_object)} of type {exception_type} in {file} line #{line}",
+            exc_info=True,
+        )
+
     def _update(self):
+        self._updatesRun += 1
+        self._dbusMon.dbusmon.follow_only(self._followed_services())
 
         # DC
         Voltage = 0
@@ -716,10 +1372,10 @@ class DbusAggBatService(object):
 
         # Temperature
         Temperature = 0
-        # list, maxima of all physical batteries
-        MaxCellTemp_list = []
-        # list, minima of all physical batteries
-        MinCellTemp_list = []
+        # dictionary {'ID' : MaxCellTemperature, ... } for all physical batteries
+        MaxCellTemp_dict = {}
+        # dictionary {'ID' : MinCellTemperature, ... } for all physical batteries
+        MinCellTemp_dict = {}
 
         # Extras
         cellVoltages_dict = {}
@@ -779,20 +1435,78 @@ class DbusAggBatService(object):
                 # DC
                 # to detect error
                 step = "Read V, I, P"
-                Voltage += self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/Dc/0/Voltage")
-                Current += self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/Dc/0/Current")
-                Power += self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/Dc/0/Power")
+
+                if settings.CAN_batteries:
+                    voltage_get = self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/Dc/0/Voltage")
+                    current_get = self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/Dc/0/Current")
+                    power_get = self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/Dc/0/Power")
+
+                    if voltage_get is None:
+                        voltage_get = self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/Voltages/Sum")
+
+                    if power_get is None and voltage_get is not None and current_get is not None:
+                        power_get = voltage_get * current_get
+
+                    if voltage_get is None or current_get is None or power_get is None:
+                        raise ConstituentDataMissing(
+                            "Missing mandatory D-Bus value while reading battery %s: "
+                            "Voltage=%s, Current=%s, Power=%s" % (i, voltage_get, current_get, power_get)
+                        )
+
+                    Voltage += voltage_get
+                    Current += current_get
+                    Power += power_get
+                else:
+                    voltage_get = self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/Dc/0/Voltage")
+                    current_get = self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/Dc/0/Current")
+                    power_get = self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/Dc/0/Power")
+
+                    # A battery can be on the bus but not serving data (e.g. its driver
+                    # restarting, which takes the service off the bus altogether). Do
+                    # NOT skip such a constituent the way the cell extrema below do:
+                    # Current and Power are sums and Voltage is divided by
+                    # NR_OF_BATTERIES afterwards, so dropping a battery would
+                    # under-report the bank and publish a wrong number to DVCC. Nothing
+                    # at all is published while this lasts; see ConstituentDataMissing.
+                    if voltage_get is None or current_get is None or power_get is None:
+                        raise ConstituentDataMissing(
+                            "Missing mandatory D-Bus value while reading battery %s: "
+                            "Voltage=%s, Current=%s, Power=%s" % (i, voltage_get, current_get, power_get)
+                        )
+
+                    Voltage += voltage_get
+                    Current += current_get
+                    Power += power_get
 
                 # Capacity
                 step = "Read and calculate capacity, SoC, Time to go"
                 InstalledCapacity += self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/InstalledCapacity")
 
                 if not settings.OWN_SOC:
-                    ConsumedAmphours += self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/ConsumedAmphours")
-                    Capacity += self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/Capacity")
-                    Soc += self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/Soc") * self._dbusMon.dbusmon.get_value(
-                        self._batteries_dict[i], "/InstalledCapacity"
-                    )
+                    if settings.CAN_batteries:
+                        ConsumedAmphours += self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/ConsumedAmphours") or 0
+                        capacity_get = self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/Capacity")
+
+                        if capacity_get is not None:
+                            Capacity += capacity_get
+                        else:
+                            installed_capacity_get = self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/InstalledCapacity")
+                            soc_get = self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/Soc")
+
+                            if installed_capacity_get is not None and soc_get is not None:
+                                Capacity += installed_capacity_get * soc_get / 100
+
+                        soc_get = self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/Soc")
+                        installed_capacity_get = self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/InstalledCapacity")
+
+                        if soc_get is not None and installed_capacity_get is not None:
+                            Soc += soc_get * installed_capacity_get
+                    else:
+                        ConsumedAmphours += self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/ConsumedAmphours")
+                        Capacity += self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/Capacity")
+                        Soc += self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/Soc") * self._dbusMon.dbusmon.get_value(
+                            self._batteries_dict[i], "/InstalledCapacity"
+                        )
                     ttg = self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/TimeToGo")
                     if (ttg is not None) and (TimeToGo is not None):
                         TimeToGo += ttg * self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/InstalledCapacity")
@@ -801,34 +1515,69 @@ class DbusAggBatService(object):
 
                 # Temperature
                 step = "Read temperatures"
-                Temperature += self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/Dc/0/Temperature")
-                MaxCellTemp_list.append(self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/System/MaxCellTemperature"))
-                MinCellTemp_list.append(self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/System/MinCellTemperature"))
+                temperature_get = self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/Dc/0/Temperature")
+
+                # same reasoning as for V, I, P above: Temperature is divided by
+                # NR_OF_BATTERIES afterwards, so a skipped constituent would skew the
+                # published average. Wait for the value instead of publishing without it.
+                if temperature_get is None:
+                    raise ConstituentDataMissing("Missing mandatory D-Bus value while reading battery %s: Temperature=%s" % (i, temperature_get))
+
+                Temperature += temperature_get
+                MaxCellTemp_dict[
+                    "%s: %s"
+                    % (
+                        self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/CustomName"),
+                        self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/System/MaxTemperatureCellId"),
+                    )
+                ] = self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/System/MaxCellTemperature")
+                MinCellTemp_dict[
+                    "%s: %s"
+                    % (
+                        self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/CustomName"),
+                        self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/System/MinTemperatureCellId"),
+                    )
+                ] = self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/System/MinCellTemperature")
 
                 # Cell voltages
                 # cell ID : its voltage
                 step = "Read max. and min cell voltages and voltage sum"
                 MaxCellVoltage_dict[
-                    "%s_%s"
+                    "%s: %s"
                     % (
-                        i,
+                        self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/CustomName"),
                         self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/System/MaxVoltageCellId"),
                     )
                 ] = self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/System/MaxCellVoltage")
                 MinCellVoltage_dict[
-                    "%s_%s"
+                    "%s: %s"
                     % (
-                        i,
+                        self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/CustomName"),
                         self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/System/MinVoltageCellId"),
                     )
                 ] = self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/System/MinCellVoltage")
 
                 # here an exception is raised and new read trial initiated if None is on Dbus
                 volt_sum_get = self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/Voltages/Sum")
+
                 if volt_sum_get is not None:
                     VoltagesSum_dict[i] = volt_sum_get
+                elif settings.CAN_batteries:
+                    max_cell_voltage = self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/System/MaxCellVoltage")
+                    min_cell_voltage = self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/System/MinCellVoltage")
+
+                    if max_cell_voltage is not None and min_cell_voltage is not None:
+                        VoltagesSum_dict[i] = ((max_cell_voltage + min_cell_voltage) / 2) * settings.NR_OF_CELLS_PER_BATTERY
+                    else:
+                        VoltagesSum_dict[i] = 0
                 else:
-                    raise TypeError(
+                    # VoltagesSum is summed over the bank and divided by
+                    # NR_OF_BATTERIES, so it is as uncomputable without this
+                    # constituent as Voltage is: wait for it rather than publish an
+                    # average over the rest. A permanently misconfigured battery
+                    # still ends in the read failure path, only later and with the
+                    # same message.
+                    raise ConstituentDataMissing(
                         f"Battery {i} returns None value of /Voltages/Sum. Please check, if the setting "
                         + "'BATTERY_CELL_DATA_FORMAT=1' in dbus-serialbattery config"
                     )
@@ -855,7 +1604,7 @@ class DbusAggBatService(object):
                 HighChargeCurrent_alarm_list.append(self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/Alarms/HighChargeCurrent"))
                 HighDischargeCurrent_alarm_list.append(self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/Alarms/HighDischargeCurrent"))
                 CellImbalance_alarm_list.append(self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/Alarms/CellImbalance"))
-                InternalFailure_alarm_list.append(self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/Alarms/InternalFailure_alarm"))
+                InternalFailure_alarm_list.append(self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/Alarms/InternalFailure"))
                 HighChargeTemperature_alarm_list.append(self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/Alarms/HighChargeTemperature"))
                 LowChargeTemperature_alarm_list.append(self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/Alarms/LowChargeTemperature"))
                 HighTemperature_alarm_list.append(self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/Alarms/HighTemperature"))
@@ -875,12 +1624,33 @@ class DbusAggBatService(object):
                 # Aggregate charge/discharge parameters
                 else:
                     step = "Read charge parameters"
+                    max_charge_current_get = self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/Info/MaxChargeCurrent")
+                    max_discharge_current_get = self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/Info/MaxDischargeCurrent")
+                    max_charge_voltage_get = self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/Info/MaxChargeVoltage")
+
+                    # CVL, CCL and DCL are aggregated over the whole bank (the minimum,
+                    # for the currents multiplied by NR_OF_BATTERIES again), so a
+                    # constituent that does not report them — a battery that is
+                    # registered and serving DC values from its fallback shunt, before
+                    # its BMS answers — makes them uncomputable. Functions._min()
+                    # answers None for a list containing one, which would publish an
+                    # invalid CVL to DVCC, break "CCL = min * NR_OF_BATTERIES" with a
+                    # bare TypeError and take the periodic log line below down with
+                    # "must be real number, not NoneType". Wait for the values instead,
+                    # exactly as for V, I, P above.
+                    if max_charge_current_get is None or max_discharge_current_get is None or max_charge_voltage_get is None:
+                        raise ConstituentDataMissing(
+                            "Missing charge parameter while reading battery %s: "
+                            "MaxChargeVoltage=%s, MaxChargeCurrent=%s, MaxDischargeCurrent=%s"
+                            % (i, max_charge_voltage_get, max_charge_current_get, max_discharge_current_get)
+                        )
+
                     # list of max. charge currents to find minimum
-                    MaxChargeCurrent_list.append(self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/Info/MaxChargeCurrent"))
+                    MaxChargeCurrent_list.append(max_charge_current_get)
                     # list of max. discharge currents  to find minimum
-                    MaxDischargeCurrent_list.append(self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/Info/MaxDischargeCurrent"))
+                    MaxDischargeCurrent_list.append(max_discharge_current_get)
                     # list of max. charge voltages  to find minimum
-                    MaxChargeVoltage_list.append(self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/Info/MaxChargeVoltage"))
+                    MaxChargeVoltage_list.append(max_charge_voltage_get)
                     # list of charge modes of batteries (Bulk, Absorption, Float, Keep always max voltage)
                     ChargeMode_list.append(self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/Info/ChargeMode"))
 
@@ -892,15 +1662,53 @@ class DbusAggBatService(object):
                 # list of AllowToBalance to find minimum
                 AllowToBalance_list.append(self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/Io/AllowToBalance"))
 
+            step = "Find max. and min. cell temperature of all batteries"
+            # skip constituents that have not reported cell extrema: a battery serving
+            # stale data before its first full BMS handshake has no per-cell source of
+            # truth (its fallback shunt cannot see cells). Deliberately loud, never
+            # silent — anything else publishing None here is a bug to chase.
+            reported_MaxCellTemp = {k: v for k, v in MaxCellTemp_dict.items() if v is not None}
+            reported_MinCellTemp = {k: v for k, v in MinCellTemp_dict.items() if v is not None}
+            # if no battery at all reported cell temperatures nothing is aggregated
+            # this cycle, so the per-battery "excluded from aggregation" warnings
+            # below would be both wrong and, over a whole gap, a flood: raise first
+            # and let the tolerated-gap handling do the (rate limited) talking
+            if not reported_MaxCellTemp or not reported_MinCellTemp:
+                raise ConstituentDataMissing("No battery reported cell temperatures")
+            self._warn_missing_extrema("cell temperature", MaxCellTemp_dict, MinCellTemp_dict)
+            MaxCellTemp_dict = reported_MaxCellTemp
+            MinCellTemp_dict = reported_MinCellTemp
+            MaxTempCellId = max(MaxCellTemp_dict, key=MaxCellTemp_dict.get)
+            MaxCellTemp = MaxCellTemp_dict[MaxTempCellId]
+            MinTempCellId = min(MinCellTemp_dict, key=MinCellTemp_dict.get)
+            MinCellTemp = MinCellTemp_dict[MinTempCellId]
+
             step = "Find max. and min. cell voltage of all batteries"
-            # placed in try-except structure for the case if some values are of None.
-            # The _max() and _min() don't work with dictionaries
+            # same None tolerance as the cell temperatures above, equally loud
+            reported_MaxCellVoltage = {k: v for k, v in MaxCellVoltage_dict.items() if v is not None}
+            reported_MinCellVoltage = {k: v for k, v in MinCellVoltage_dict.items() if v is not None}
+            if not reported_MaxCellVoltage or not reported_MinCellVoltage:
+                raise ConstituentDataMissing("No battery reported cell voltages")
+            self._warn_missing_extrema("cell voltage", MaxCellVoltage_dict, MinCellVoltage_dict)
+            MaxCellVoltage_dict = reported_MaxCellVoltage
+            MinCellVoltage_dict = reported_MinCellVoltage
             MaxVoltageCellId = max(MaxCellVoltage_dict, key=MaxCellVoltage_dict.get)
             MaxCellVoltage = MaxCellVoltage_dict[MaxVoltageCellId]
             MinVoltageCellId = min(MinCellVoltage_dict, key=MinCellVoltage_dict.get)
             MinCellVoltage = MinCellVoltage_dict[MinVoltageCellId]
 
-        except Exception:
+        except Exception as error:
+            # A constituent that is not serving data at all is not a failure of
+            # ours: a battery driver restarting takes its service off the bus and
+            # the monitor answers None for its paths. Publish nothing while that
+            # lasts and come back on the next cycle, rather than restarting this
+            # process over a neighbour's normal restart. Every other exception
+            # keeps the read trial semantics below unchanged, and so does this
+            # one once the gap outlives MISSING_DATA_TOLERANCE.
+            if isinstance(error, ConstituentDataMissing) and self._tolerate_missing_data(error):
+                self._arm_retry()
+                return True
+
             (
                 exception_type,
                 exception_object,
@@ -912,15 +1720,7 @@ class DbusAggBatService(object):
             logging.error(f"Exception occurred: {repr(exception_object)} of type {exception_type} in {file} line #{line}")
             logging.error(f"Local variables at error: {locals_at_error}")
             logging.error("Occured during step %s, Battery %s." % (step, i))
-            logging.error("Read trial nr. %d" % self._readTrials)
-            self._readTrials += 1
-            if self._readTrials > settings.READ_TRIALS:
-                logging.error("DBus read failed. Exiting...")
-                tt.sleep(settings.TIME_BEFORE_RESTART)
-                sys.exit(1)
-            else:
-                # next call allowed
-                return True
+            return self._count_read_failure()
 
         #####################################################
         # Process collected values (except of dictionaries) #
@@ -930,10 +1730,6 @@ class DbusAggBatService(object):
         Voltage = Voltage / settings.NR_OF_BATTERIES
         Temperature = Temperature / settings.NR_OF_BATTERIES
         VoltagesSum = sum(VoltagesSum_dict.values()) / settings.NR_OF_BATTERIES
-
-        # find max and min cell temperature (have no ID)
-        MaxCellTemp = self._fn._max(MaxCellTemp_list)
-        MinCellTemp = self._fn._min(MinCellTemp_list)
 
         # find max in alarms
         LowVoltage_alarm = self._fn._max(LowVoltage_alarm_list)
@@ -953,15 +1749,20 @@ class DbusAggBatService(object):
 
         # find max. charge voltage (if needed)
         if not settings.OWN_CHARGE_PARAMETERS:
-            if settings.KEEP_MAX_CVL and any("Float" in item for item in ChargeMode_list):
+            # a battery that does not publish /Info/ChargeMode at all reads as None
+            # here, which must not decide the CVL and must not raise either
+            if settings.KEEP_MAX_CVL and any(item is not None and "Float" in item for item in ChargeMode_list):
                 MaxChargeVoltage = self._fn._max(MaxChargeVoltage_list)
 
             else:
                 MaxChargeVoltage = self._fn._min(MaxChargeVoltage_list)
 
-            MaxChargeCurrent = self._fn._min(MaxChargeCurrent_list) * settings.NR_OF_BATTERIES
-
-            MaxDischargeCurrent = self._fn._min(MaxDischargeCurrent_list) * settings.NR_OF_BATTERIES
+            if settings.CAN_batteries:
+                MaxChargeCurrent = sum(MaxChargeCurrent_list)
+                MaxDischargeCurrent = sum(MaxDischargeCurrent_list)
+            else:
+                MaxChargeCurrent = self._fn._min(MaxChargeCurrent_list) * settings.NR_OF_BATTERIES
+                MaxDischargeCurrent = self._fn._min(MaxDischargeCurrent_list) * settings.NR_OF_BATTERIES
 
         AllowToCharge = self._fn._min(AllowToCharge_list)
         AllowToDischarge = self._fn._min(AllowToDischarge_list)
@@ -1041,29 +1842,40 @@ class DbusAggBatService(object):
                     success = False
                     pass
                 else:
-                    self._readTrials += 1
-                    if self._readTrials > settings.READ_TRIALS:
-                        tt.sleep(settings.TIME_BEFORE_RESTART)
-                        sys.exit(1)
-                    else:
-                        # next call allowed
-                        return True
+                    return self._count_read_failure()
 
             if success:
-                if settings.INVERT_SMARTSHUNTS:
-                    Current_VE -= Current_SHUNTS
+                # When a battery-mode SmartShunt is configured to be the
+                # authoritative bank-current source (`SMARTSHUNT_AS_BATTERY_CURRENT`
+                # = True), use Current_SHUNTS directly and ignore the Quattro+MPPT
+                # sum. This is the right choice for setups where the SmartShunt is
+                # wired in-line with the bank — its reading already includes the
+                # Multi/MPPT contributions, so adding them again would double-count.
+                # Falls through to the original additive behaviour when the flag
+                # is False (default) or no battery-mode shunt is in the list.
+                if settings.SMARTSHUNT_AS_BATTERY_CURRENT and self._num_battery_shunts > 0:
+                    Current = Current_SHUNTS
                 else:
-                    Current_VE += Current_SHUNTS
-                # BMS current overwritten only if no exception raised
-                Current = Current_VE
+                    if settings.INVERT_SMARTSHUNTS:
+                        Current_VE -= Current_SHUNTS
+                    else:
+                        Current_VE += Current_SHUNTS
+                    # BMS current overwritten only if no exception raised
+                    Current = Current_VE
                 # calculate own power (not read from BMS)
-                Power = Voltage * Current_VE
+                Power = Voltage * Current
             else:
                 # the BMS values are not overwritten
                 logging.error("Victron current reading error. Using BMS current and power instead")
 
         # must be reset after try-except of all reads
         self._readTrials = 1
+        self._readFailingSince = None
+
+        # every constituent answered: close a tolerated gap if one was open. The
+        # Coulomb counter below picks the elapsed time up from _timeOld, which no
+        # skipped cycle touches, so the gap is integrated exactly once.
+        self._missing_data_complete_again()
 
         ####################################################################################################
         # Calculate own charge/discharge parameters (overwrite the values received from the SerialBattery) #
@@ -1101,12 +1913,7 @@ class DbusAggBatService(object):
                     if Voltage <= CVL_NORMAL:
                         self._balancing = 0
                         self._lastBalancing = int((dt.now()).strftime("%j"))
-                        self._lastBalancing_file = open(
-                            "/data/apps/dbus-aggregate-batteries/storedvalue_last_balancing",
-                            "w",
-                        )
-                        self._lastBalancing_file.write("%s" % self._lastBalancing)
-                        self._lastBalancing_file.close()
+                        _write_atomic(_STATE_FILE_BALANCING, "%s" % self._lastBalancing)
                         logging.info("CVL increase for balancing de-activated")
 
                 if self._balancing == 0:
@@ -1116,12 +1923,7 @@ class DbusAggBatService(object):
             elif (time_unbalanced > 0) and (Voltage >= CVL_BALANCING) and ((MaxCellVoltage - MinCellVoltage) < settings.CELL_DIFF_MAX):
                 logging.info("Balancing goal reached with full charging set as normal. Updating storedvalue_last_balancing file")
                 self._lastBalancing = int((dt.now()).strftime("%j"))
-                self._lastBalancing_file = open(
-                    "/data/apps/dbus-aggregate-batteries/storedvalue_last_balancing",
-                    "w",
-                )
-                self._lastBalancing_file.write("%s" % self._lastBalancing)
-                self._lastBalancing_file.close()
+                _write_atomic(_STATE_FILE_BALANCING, "%s" % self._lastBalancing)
 
             if Voltage >= CVL_BALANCING:
                 # reset Coulumb counter to 100%
@@ -1222,29 +2024,39 @@ class DbusAggBatService(object):
         # own Coulomb counter (runs even the BMS values are used) #
         ###########################################################
 
-        deltaTime = tt.time() - self._timeOld
-        self._timeOld = tt.time()
-        if Current > 0:
+        # one sample for both, so that no time falls between the two reads. Cycles
+        # that published nothing (a tolerated gap, a counted read trial) never got
+        # here, so _timeOld still points at the last integrated cycle and their
+        # elapsed time is integrated here, once.
+        timeNow = tt.time()
+        deltaTime = timeNow - self._timeOld
+        self._timeOld = timeNow
+        # integrate the current that flowed during the interval, which is the one
+        # read at the previous update: updates run on every change of an input,
+        # so the current read now has only just started to flow. With intervals
+        # up to REACTIVE_FLOOR_S long, charging the whole interval at the new
+        # current would misplace e.g. 100 A x 10 s = 0.28 Ah on every load step.
+        intervalCurrent = Current if self._intervalCurrent is None else self._intervalCurrent
+        self._intervalCurrent = Current
+        if intervalCurrent > 0:
             # charging (with efficiency)
-            self._ownCharge += Current * (deltaTime / 3600) * settings.BATTERY_EFFICIENCY
+            self._ownCharge += intervalCurrent * (deltaTime / 3600) * settings.BATTERY_EFFICIENCY
         else:
             # discharging
-            self._ownCharge += Current * (deltaTime / 3600)
+            self._ownCharge += intervalCurrent * (deltaTime / 3600)
         self._ownCharge = max(self._ownCharge, 0)
         self._ownCharge = min(self._ownCharge, InstalledCapacity)
 
         # store the charge into text file if changed significantly (avoid frequent file access)
         if abs(self._ownCharge - self._ownCharge_old) >= (settings.CHARGE_SAVE_PRECISION * InstalledCapacity):
-            self._charge_file = open("/data/apps/dbus-aggregate-batteries/storedvalue_charge", "w")
-            self._charge_file.write("%.3f" % self._ownCharge)
-            self._charge_file.close()
+            _write_atomic(_STATE_FILE_CHARGE, "%.3f" % self._ownCharge)
             self._ownCharge_old = self._ownCharge
 
         # overwrite BMS charge values
         if settings.OWN_SOC:
             Capacity = self._ownCharge
             Soc = 100 * self._ownCharge / InstalledCapacity
-            ConsumedAmphours = InstalledCapacity - self._ownCharge
+            ConsumedAmphours = -InstalledCapacity + self._ownCharge  # zero if fully charged, otherwise negative
             if (self._dbusMon.dbusmon.get_value("com.victronenergy.system", "/SystemState/LowSoc") == 0) and (Current < 0):
                 TimeToGo = -3600 * self._ownCharge / Current
             else:
@@ -1280,7 +2092,9 @@ class DbusAggBatService(object):
             # send temperature
             bus["/Dc/0/Temperature"] = Temperature
             bus["/System/MaxCellTemperature"] = MaxCellTemp
+            bus["/System/MaxTemperatureCellId"] = MaxTempCellId
             bus["/System/MinCellTemperature"] = MinCellTemp
+            bus["/System/MinTemperatureCellId"] = MinTempCellId
 
             # send cell voltages
             bus["/System/MaxCellVoltage"] = MaxCellVoltage
@@ -1348,18 +2162,43 @@ class DbusAggBatService(object):
         if settings.LOG_PERIOD > 0 and int(tt.time()) - self._logLastPrintTimeStamp >= settings.LOG_PERIOD:
             self._logLastPrintTimeStamp = int(tt.time())
             logging.info(f"Repetitive logging (every {settings.LOG_PERIOD}s)")
-            logging.info("|- CVL: %.1fV, CCL: %.0fA, DCL: %.0fA" % (MaxChargeVoltage, MaxChargeCurrent, MaxDischargeCurrent))
-            logging.info("|- Bat. voltage: %.1fV, Bat. current: %.0fA, SoC: %.1f%%, Balancing state: %d" % (Voltage, Current, Soc, self._balancing))
             logging.info(
-                "|- Min. cell voltage: %s: %.3fV, Max. cell voltage: %s: %.3fV, difference: %.3fV"
+                "|- CVL: %sV, CCL: %sA, DCL: %sA"
                 % (
-                    MinVoltageCellId,
-                    MinCellVoltage,
-                    MaxVoltageCellId,
-                    MaxCellVoltage,
-                    MaxCellVoltage - MinCellVoltage,
+                    _log_value(MaxChargeVoltage),
+                    _log_value(MaxChargeCurrent, "%.0f"),
+                    _log_value(MaxDischargeCurrent, "%.0f"),
                 )
             )
+            logging.info(
+                "|- Bat. voltage: %sV, Bat. current: %sA, SoC: %s%%, Balancing state: %s"
+                % (
+                    _log_value(Voltage),
+                    _log_value(Current, "%.0f"),
+                    _log_value(Soc),
+                    _log_value(self._balancing, "%d"),
+                )
+            )
+            logging.info(
+                "|- Min. cell voltage: %s: %sV, Max. cell voltage: %s: %sV, difference: %sV"
+                % (
+                    MinVoltageCellId,
+                    _log_value(MinCellVoltage, "%.3f"),
+                    MaxVoltageCellId,
+                    _log_value(MaxCellVoltage, "%.3f"),
+                    _log_value(None if MinCellVoltage is None or MaxCellVoltage is None else MaxCellVoltage - MinCellVoltage, "%.3f"),
+                )
+            )
+            logging.info(
+                "|- Updates since the last log: %d (%d on input change, %d retried while failing, %d periodic)"
+                % (
+                    self._updatesRun,
+                    self._updatesReactive - self._updatesRetry,
+                    self._updatesRetry,
+                    self._updatesRun - self._updatesReactive,
+                )
+            )
+            self._updatesRun = self._updatesReactive = self._updatesRetry = 0
 
         return True
 

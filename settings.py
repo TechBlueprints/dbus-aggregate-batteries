@@ -92,6 +92,55 @@ def get_bool_from_config(group: str, option: str) -> bool:
     return config[group].get(option, "False").lower() == "true"
 
 
+def get_smartshunts_from_config(group: str, option: str):
+    """
+    Get a SmartShunt selector from the config file.
+
+    The driver's USE_SMARTSHUNTS handling (see dbus-aggregate-batteries.py)
+    accepts either a bool ("True"/"False" — use all or none of the available
+    SmartShunts) or a list of VRM instance ids and/or shunt CustomNames
+    (e.g. ``[277]``, ``[279, 280]``, ``["MyShunt", 279]``). The list form is
+    documented in config.default.ini but won't reach the driver if parsed as
+    a plain bool, so this helper handles both cases.
+
+    Uses ``json.loads`` for list parsing (no code execution).
+
+    :param group: Group in the config file
+    :param option: Option in the config file
+    :return: bool or list
+    """
+    import json
+
+    raw = config[group].get(option, "False").strip()
+    if not raw:
+        return False
+    # Bool forms first
+    low = raw.lower()
+    if low in ("true", "yes", "1"):
+        return True
+    if low in ("false", "no", "0"):
+        return False
+    # List form: accept Python single-quoted strings by normalising to JSON
+    if raw.startswith("[") and raw.endswith("]"):
+        candidate = raw.replace("'", '"')
+        try:
+            val = json.loads(candidate)
+        except (ValueError, TypeError):
+            val = None
+        if isinstance(val, list):
+            # Each element must be int (VRM instance) or str (custom name).
+            # The driver match loop only handles those two types; bool/float/None
+            # would crash it with a confusing error later, so reject up front.
+            # bool is a subclass of int in Python — exclude it explicitly.
+            bad = [(idx, item) for idx, item in enumerate(val) if isinstance(item, bool) or not isinstance(item, (int, str))]
+            if bad:
+                errors_in_config.append(f"Invalid {option} list elements: {bad!r}. Each entry must be an int (VRM instance) or str (custom name).")
+                return False
+            return val
+    errors_in_config.append(f"Invalid {option} value: {raw!r}. Expected True/False or list like [277].")
+    return False
+
+
 def get_float_from_config(group: str, option: str, default_value: float = 0) -> float:
     """
     Get a float value from the config file.
@@ -196,6 +245,17 @@ SMARTSHUNT_NAME_KEYWORD: str = config["DEFAULT"]["SMARTSHUNT_NAME_KEYWORD"]
 SMARTSHUNT_INSTANCE_NAME_PATH: str = config["DEFAULT"]["SMARTSHUNT_INSTANCE_NAME_PATH"]
 SEARCH_TRIALS: int = get_int_from_config("DEFAULT", "SEARCH_TRIALS")
 READ_TRIALS: int = get_int_from_config("DEFAULT", "READ_TRIALS")
+
+# Seconds a battery may serve no data at all (typically while its driver restarts)
+# before it counts as a read failure. Nothing is published while waiting, so no
+# aggregate over a part of the bank can reach DVCC. 0 disables the waiting.
+# The default covers a clean single driver restart (roughly 50 s measured on a
+# Cerbo GX) with margin, and deliberately not a compound restart landing on one
+# still initialising (125 s to 134 s measured): a gap that long is a problem to
+# escalate, not one to sit out.
+MISSING_DATA_TOLERANCE: int = get_int_from_config("DEFAULT", "MISSING_DATA_TOLERANCE")
+check_config_issue(MISSING_DATA_TOLERANCE < 0, "MISSING_DATA_TOLERANCE must be 0 or greater.")
+
 UPDATE_INTERVAL_FIND_DEVICES: int = get_int_from_config("DEFAULT", "UPDATE_INTERVAL_FIND_DEVICES")
 UPDATE_INTERVAL_DATA: int = get_int_from_config("DEFAULT", "UPDATE_INTERVAL_DATA")
 TIME_BEFORE_RESTART: int = get_int_from_config("DEFAULT", "TIME_BEFORE_RESTART")
@@ -203,8 +263,10 @@ TIME_BEFORE_RESTART: int = get_int_from_config("DEFAULT", "TIME_BEFORE_RESTART")
 
 # ----- Options -----
 CURRENT_FROM_VICTRON: bool = get_bool_from_config("DEFAULT", "CURRENT_FROM_VICTRON")
-USE_SMARTSHUNTS: bool = get_bool_from_config("DEFAULT", "USE_SMARTSHUNTS")
+CAN_batteries: bool = get_bool_from_config("DEFAULT", "CAN_batteries")
+USE_SMARTSHUNTS = get_smartshunts_from_config("DEFAULT", "USE_SMARTSHUNTS")
 INVERT_SMARTSHUNTS: bool = get_bool_from_config("DEFAULT", "INVERT_SMARTSHUNTS")
+SMARTSHUNT_AS_BATTERY_CURRENT: bool = get_bool_from_config("DEFAULT", "SMARTSHUNT_AS_BATTERY_CURRENT")
 IGNORE_SMARTSHUNT_ABSENCE: bool = get_bool_from_config("DEFAULT", "IGNORE_SMARTSHUNT_ABSENCE")
 OWN_SOC: bool = get_bool_from_config("DEFAULT", "OWN_SOC")
 ZERO_SOC: bool = get_bool_from_config("DEFAULT", "ZERO_SOC")
@@ -267,6 +329,33 @@ if not CELL_DISCHARGE_LIMITED_CURRENT or len(CELL_DISCHARGE_LIMITED_CURRENT) < 2
 KEEP_MAX_CVL: bool = get_bool_from_config("DEFAULT", "KEEP_MAX_CVL")
 SEND_CELL_VOLTAGES: int = get_int_from_config("DEFAULT", "SEND_CELL_VOLTAGES")
 LOG_PERIOD: int = get_int_from_config("DEFAULT", "LOG_PERIOD")
+
+
+# ----- Dbus publish gate -----
+# Minimum change of a measured value before it is published on Dbus again.
+# 0 publishes on every change (repeated identical values are still suppressed).
+PUBLISH_GATE_VOLTAGE: float = get_float_from_config("DEFAULT", "PUBLISH_GATE_VOLTAGE")
+PUBLISH_GATE_CURRENT: float = get_float_from_config("DEFAULT", "PUBLISH_GATE_CURRENT")
+PUBLISH_GATE_POWER: float = get_float_from_config("DEFAULT", "PUBLISH_GATE_POWER")
+PUBLISH_GATE_TEMPERATURE: float = get_float_from_config("DEFAULT", "PUBLISH_GATE_TEMPERATURE")
+PUBLISH_GATE_SOC: float = get_float_from_config("DEFAULT", "PUBLISH_GATE_SOC")
+PUBLISH_GATE_TIME_TO_GO: float = get_float_from_config("DEFAULT", "PUBLISH_GATE_TIME_TO_GO")
+PUBLISH_GATE_CONSUMED_AMPHOURS: float = get_float_from_config("DEFAULT", "PUBLISH_GATE_CONSUMED_AMPHOURS")
+PUBLISH_HEARTBEAT: int = get_int_from_config("DEFAULT", "PUBLISH_HEARTBEAT")
+
+for _option, _value in (
+    ("PUBLISH_GATE_VOLTAGE", PUBLISH_GATE_VOLTAGE),
+    ("PUBLISH_GATE_CURRENT", PUBLISH_GATE_CURRENT),
+    ("PUBLISH_GATE_POWER", PUBLISH_GATE_POWER),
+    ("PUBLISH_GATE_TEMPERATURE", PUBLISH_GATE_TEMPERATURE),
+    ("PUBLISH_GATE_SOC", PUBLISH_GATE_SOC),
+    ("PUBLISH_GATE_TIME_TO_GO", PUBLISH_GATE_TIME_TO_GO),
+    ("PUBLISH_GATE_CONSUMED_AMPHOURS", PUBLISH_GATE_CONSUMED_AMPHOURS),
+):
+    check_config_issue(_value < 0, f"{_option} must be 0 or greater.")
+del _option, _value
+
+check_config_issue(PUBLISH_HEARTBEAT <= 0, "PUBLISH_HEARTBEAT must be greater than 0.")
 
 
 # print errors and exit if there are any

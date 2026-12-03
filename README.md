@@ -1,6 +1,28 @@
-## Version 4.0.20251009
+## Version 4.3.20260611
 
-Many thanks to all contibutors for their help. The newest and most substantial contributions are from:
+dj0abr:
+- Pylontech support added. Activate by setting CAN_batteries = True in config.ini
+
+## Version 4.2.20260514
+
+baudje:
+- Smart Shunts as battery current source
+
+Dr.Gigavolt:
+- The sign of ConsumedAmphours changed to negative
+
+## Version 4.1.20260227
+
+Mr-Manuel:
+- Improved logging
+- Added High Cell Voltage alarm
+- Custom name path added, this allows the user to set a custom name for this driver. The name is stored in com.victronenergy.settings/Settings/Devices/aggregatebatteries/CustomName
+- Battery custom name and cell name of min/max temperature (Mr-Manuel)
+
+Clinton Goudie-Nice, cursoragent:
+- fix: use dbus.SystemBus() singleton to prevent D-Bus connection leaks. The custom SystemBus and SessionBus classes inherit from dbus.bus.BusConnection, which creates a new connection to the D-Bus daemon on every instantiation. When the GLib main loop is set as the default (via DBusGMainLoop), these connections are pinned in memory by C-level GLib watch/timeout references that Python's GC cannot reach. Over time this exhausts the per-UID connection limit (org.freedesktop.DBus.Error.LimitsExceeded).
+
+## Version 4.0.20251009
 
 Mr-Manuel:
 - cleaning up the code
@@ -11,19 +33,8 @@ Mr-Manuel:
 atillac:
 - many options with Smart Shunts
 
-We very appreciate your testing and reporting before we file a new release.
+Many thanks to all contibutors.We very appreciate your testing and bug reporting.
 
------------------------------------------------------------------------------------------------------------------------------------------------------
-### Troubles with previous version with new Venus OS
-
-I deleted releases after July 7-th 2025 because there were issues with new installation stcripts. If you need to make make the release 3.5.20250707 running after upgrade of the Venus OS, please proceed as follows:
-
-- copy the dbus-aggregate-batteries directory into /data/app manually
-- in dbus-aggregate-batteries/aggregatebatteries.py change all absolute paths /data to /data/apps
-- in dbus-aggregate-batteries/service/run change path /data to /data/apps
-- remove the old symbolic link /service/dbus-aggregate-batteries
-- create new symbolic link: ln -s /data/apps/dbus-aggregate-batteries/service /service/dbus-aggregate-batteries
-- if you need shell scripts, change paths there to /data/apps as well. In this case correct the path to reinstall-local.sh in /data/rc.local. If you don't need them, you can delete them as well as the entry in rc.local. I recommend to keep and correct at least restart.sh and restart_dbus-serial-battery.sh, they are useful for debugging.
 -----------------------------------------------------------------------------------------------------------------------------------------------------
 
 ## History
@@ -78,13 +89,90 @@ https://github.com/Dr-Gigavolt/dbus-aggregate-batteries/issues/24
 ## Function
 
 On start, the program searches for DBus services:
-- all Serial Batteries. Smart Shunts as battery current monitor are neither supported nor needed, you can activate precise current measurement by Victron devices if the precision of your BMS is not sufficient.
+- all Serial Batteries. By default Smart Shunts are not used as the battery current source — precise current measurement can be activated via `CURRENT_FROM_VICTRON = True`, which sums Multiplus/Quattro and solar charger DC currents. For systems with a current source the driver does not enumerate (Orion DC-DC, external DC chargers, anything registered outside `com.victronenergy.{vebus,solarcharger}`), enable `SMARTSHUNT_AS_BATTERY_CURRENT = True` together with `USE_SMARTSHUNTS = [<instance>]` to use a battery-mode SmartShunt as the authoritative bank current — see "Smart Shunts as battery current source" below.
 - one Smart Shunt for DC load (option)
 - Multiplus or Quattro (or cluster of them) for DC current measurement
 - all solar chargers (SmartSolar, BlueSolar, MPPT RS) for DC current measurement
 
-The data from DBus are collected, processed and the results are sent back to DBus once per second.
+The data from DBus are collected, processed and the results are sent back to DBus when a monitored battery value changes, and in any case periodically.
 Dbus monitor defined in dbusmon.py is used instead of VeDbusItemImport which was very resource hungry (since V2.0). I strongly recommend to everyone modifying the code to keep this technique.
+The monitor listens only to the services the aggregation reads, as listed by `_followed_services()` in the driver, instead of to every service on the bus. Code that reads another service from the monitor must add it there; otherwise the read returns `None` and logs a warning.
+
+### Dbus publish gate
+
+Aggregated values are averages, so they almost never repeat exactly and nearly every path would end up in an `ItemsChanged` signal every second, even on an idle bank. Every consumer (systemcalc, VRM logger, GUI, MQTT) pays for that. A value is therefore only published again once it has moved by at least its threshold, measured against the value last published, so slow drift is never lost:
+
+| Option | Default | Path |
+| --- | --- | --- |
+| `PUBLISH_GATE_VOLTAGE` | 0.01 V | `/Dc/0/Voltage` |
+| `PUBLISH_GATE_CURRENT` | 0.1 A | `/Dc/0/Current` |
+| `PUBLISH_GATE_POWER` | 5 W | `/Dc/0/Power` |
+| `PUBLISH_GATE_TEMPERATURE` | 0.2 °C | `/Dc/0/Temperature` |
+| `PUBLISH_GATE_SOC` | 0.1 % | `/Soc` |
+| `PUBLISH_GATE_TIME_TO_GO` | 60 s | `/TimeToGo` |
+| `PUBLISH_GATE_CONSUMED_AMPHOURS` | 0.1 Ah | `/ConsumedAmphours` |
+
+Set a threshold to `0` to publish that value on every change. Values that did not change at all are never re-sent, whatever the threshold.
+
+Charge and discharge limits (`CVL`, `CCL`, `DCL`), alarms and texts are **not** gated — they are published immediately on any change, so DVCC and alarm consumers never see a delayed value.
+
+`PUBLISH_HEARTBEAT` (default `900` seconds) re-publishes everything periodically, so consumers watching the update time still see the service as alive on a quiet bank.
+
+### Reactive updates
+
+The aggregated values are recalculated when one of the services the aggregation reads reports a changed value, instead of on a fixed one second timer. Those are the aggregated batteries and, depending on the configuration, the Multi, the MPPTs, the SmartShunts and the system service; other battery services on the bus do not trigger anything. A burst of changes results in one recalculation, not one per value. Changes therefore reach DBus sooner than with the old poll, and an idle bank costs almost no CPU.
+
+The timer remains as a slow floor so that time integration, staleness detection and the read failure counter keep running on a silent bus. Its period is `UPDATE_INTERVAL_DATA`, but at least 10 seconds — with reactive updates a shorter period would only repeat work that has already been done.
+
+While an update does not complete, because a read failed or a battery is not serving data, it is retried every `UPDATE_INTERVAL_DATA` seconds until one completes. A failing read is therefore given up on as fast as with the old timer: the driver exits once there have been `READ_TRIALS` failed reads in a row and the first of them is at least `(READ_TRIALS - 1) * UPDATE_INTERVAL_DATA` seconds old, which is 9 seconds with the defaults.
+
+### Batteries that stop serving data
+
+A battery driver that restarts takes its service off the DBus, and the monitor then returns `None` for its paths instead of reporting an error. A battery that has just registered but whose BMS has not answered yet behaves the same way for the values it cannot produce, typically the per-cell voltages and temperatures and the charge parameters. Both are normal events, so the aggregation waits for the battery instead of exiting and restarting.
+
+While a battery is not serving data, **nothing is published at all**. `Current` and `Power` are sums over all batteries and `Voltage` and `Temperature` are divided by `NR_OF_BATTERIES`, so an aggregate over the remaining batteries would under-report the bank current or skew the average; the same holds for `CVL`, `CCL` and `DCL`, which are the minimum over all batteries. The values published last stay on the DBus, so consumers see the last complete aggregate rather than a partial one.
+
+`MISSING_DATA_TOLERANCE` (default `120` seconds) is how long this is waited out. A restart of a single battery driver takes roughly 50 seconds, so the default carries real margin over the case it exists for. It deliberately does not cover a compound restart, one landing on another that is still initialising, which was measured at 125 to 134 seconds of absence: a battery missing for two minutes is a problem in its own right, and escalating it is a better answer than sitting it out silently. Both figures come from one two-battery BLE system on a Cerbo GX. When the values are complete again, publishing resumes and the log says how long the gap lasted. When the tolerance is exceeded, the read is counted as a failure as before and the driver exits after `READ_TRIALS` so that the service manager restarts it. That log line names the battery and how long it has been missing, so a system that genuinely needs a longer window says which number it needs. Set `MISSING_DATA_TOLERANCE = 0` to switch the waiting off and count read failures immediately.
+
+The published values must therefore be treated as potentially up to `MISSING_DATA_TOLERANCE` seconds old. Nothing on the DBus marks them as stale: while waiting, the last complete aggregate stays exactly as it was, and consumers, DVCC included, act on it. On a bank at rest that costs nothing; under load the published current is that much older than the bank it describes, and a battery that is genuinely broken or has been removed is tolerated in silence for as long as the window lasts. That is why the default is sized to the ordinary case with margin rather than to the worst case seen: every second added to the window is a second of acting on values the aggregation already knows are stale.
+
+The log names the battery and the missing value when the gap opens, repeats it once a minute while it lasts, and logs the recovery.
+
+A battery that reports no cell voltages or temperatures while the others do is not a gap: it is excluded from that one aggregation and the aggregated values are published as usual. This is logged the same way, per battery and per quantity — named when it is first excluded, repeated once a minute while it lasts, and named again when its cell data comes back. A battery running on its fallback shunt has no cell data until its BMS answers, which can be tens of seconds, and the number of update cycles in that time depends on how often the other batteries report a change.
+
+### Measurement graph
+
+This driver republishes values it computes from other battery services, so anything summing DC current across the bus would count the same energy twice: once in this service and once in each battery it aggregates. Name matching is the usual workaround and it is fragile — a driver can be renamed, and a user can set any `CustomName`.
+
+The service therefore states what it is, in five string paths shared with the battery drivers:
+
+| Path | Value | Published by | Meaning |
+| --- | --- | --- | --- |
+| `/Measurement/Kind` | `direct` or `derived` | every participant | `direct`: I measure a physical device. `derived`: I compute from other services |
+| `/Measurement/PhysicalDevice` | opaque string | `direct` only | grouping key — two services with the same value measure the same physical thing |
+| `/Measurement/PeerServices` | comma-separated service names | `direct` only | other services observing my physical device |
+| `/Measurement/LineAuthority` | single service name | `direct` only | which service is the truth for line voltage and current |
+| `/Measurement/TracksServices` | comma-separated service names | `derived` only | what I aggregate |
+
+This driver is `derived`, so it publishes `Kind` and `TracksServices` and nothing else: the three `direct` keys identify a physical device and would be meaningless here. `TracksServices` is filled once the battery search completes, sorted and comma separated without spaces, and it names the services actually discovered rather than anything configured.
+
+A consumer can then exclude this service structurally instead of by name, and knows exactly which services it would be double counting.
+
+The full contract — value formats, how a consumer resolves the graph, and what an absent path means — is in [docs/measurement-topology.md](docs/measurement-topology.md). The same document ships with the battery drivers that publish the `direct` half.
+
+### Smart Shunts as battery current source
+
+By default the aggregate computes bank current as `Quattro/Multiplus + solar chargers + DC-load shunts`. This is correct for most setups, but it cannot see current sources the driver does not enumerate — most notably Orion DC-DC converters (registered as `com.victronenergy.dcdc`), which often carry alternator charge into the battery bank. In that case the driver under-reports charge current and the alternator contribution is invisible to ESS, DVCC and VRM.
+
+If a battery-mode SmartShunt is wired as the bank's master shunt, set in `config.ini`:
+
+- `USE_SMARTSHUNTS = [<instance>]` — battery-mode SmartShunt instance number(s). The shunt must see all current flowing into and out of the bank.
+- `SMARTSHUNT_AS_BATTERY_CURRENT = True`
+- `INVERT_SMARTSHUNTS = True` — only if your shunt is wired with reversed polarity.
+
+The aggregate then uses the SmartShunt reading directly as the bank current, instead of summing the Victron sources. This avoids both the invisibility problem above and double-counting (the master SmartShunt already includes Quattro and MPPT contributions).
+
+Leave `SMARTSHUNT_AS_BATTERY_CURRENT = False` (the default) if your SmartShunt only monitors a subset of the bank current — for example a load branch — and let the driver continue to sum Victron sources via `CURRENT_FROM_VICTRON`.
 
 If you wish to combine the charger control parameters (`CVL - Charge Voltage Limit`, `CCL - Charge Current Limit`, `DCL - Discharge Current Limit`) provided by all instances of dbus-serialbattery, please set `OWN_CHARGE_PARAMETERS = False`.
 
